@@ -1,0 +1,118 @@
+name: Build ORANGEFOX Recovery (klimt)
+on:
+  workflow_dispatch:
+concurrency:
+  group: build-${ github.ref }
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Maximize Disk Space
+        shell: bash
+        run: |
+          sudo systemctl stop docker docker.socket containerd 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/swift /usr/local/share/boost /usr/local/lib/node_modules /opt/hostedtoolcache /usr/share/miniconda /usr/local/share/chromium /usr/local/lib/heroku /usr/local/share/powershell /usr/share/az_* /usr/local/graalvm /usr/share/mysql /usr/local/julia* /var/lib/docker
+          sudo apt-get clean
+          df -h
+      - name: Install Build Dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ccache git git-lfs aria2 repo bc bison build-essential ccache curl flex g++-multilib gcc-multilib gnupg gperf lib32ncurses5-dev liblz4-tool libncurses5-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush schedtool squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3
+      - name: Sync OrangeFox fox_12.1 Source
+        shell: bash
+        run: |
+          git config --global user.name "TLPBuilder"
+          git config --global user.email "builder@tlp.local"
+          git config --global color.ui false
+          mkdir -p "$HOME/fox_sync" && cd "$HOME/fox_sync"
+          git clone https://gitlab.com/OrangeFox/sync.git
+          cd sync
+          chmod +x orangefox_sync.sh
+          ./orangefox_sync.sh --branch 12.1 --path "$HOME/fox_12.1"
+          ls -la "$HOME/fox_12.1"
+          test -f "$HOME/fox_12.1/build/envsetup.sh"
+          rm -rf "$HOME/fox_12.1/.repo" "$HOME/fox_sync"
+          df -h
+      - name: Checkout Device Tree
+        uses: actions/checkout@v4
+        with:
+          path: device_src
+      - name: Copy Device Tree to OrangeFox
+        shell: bash
+        run: |
+          mkdir -p "$HOME/fox_12.1/device/xiaomi/klimt"
+          cp -r device_src/* "$HOME/fox_12.1/device/xiaomi/klimt/"
+          DEV_BC="$HOME/fox_12.1/device/xiaomi/klimt/BoardConfig.mk"
+          grep -E "BOARD_BOOT_HEADER_VERSION|BOARD_MKBOOTIMG_ARGS|BOARD_INCLUDE_RECOVERY_RAMDISK_IN_VENDOR_BOOT|BOARD_MOVE_RECOVERY" "$DEV_BC"
+          ls -la "$HOME/fox_12.1/device/xiaomi/klimt"
+      - name: Build OrangeFox (vendorbootimage)
+        shell: bash
+        run: |
+          set +e
+          set +o pipefail
+          cd "$HOME/fox_12.1" || exit 1
+          AVAIL_ROOT=$(df -BM --output=avail "$HOME" | tail -1 | tr -dc '0-9')
+          AVAIL_MNT=$(df -BM --output=avail /mnt 2>/dev/null | tail -1 | tr -dc '0-9')
+          [ -z "$AVAIL_MNT" ] && AVAIL_MNT=0
+          echo "[DISK] Free root=$AVAIL_ROOT MB | mnt=$AVAIL_MNT MB"
+          if [ "$AVAIL_MNT" -gt "$AVAIL_ROOT" ] && [ "$AVAIL_MNT" -gt 20000 ]; then
+            sudo mkdir -p /mnt/ofox_out && sudo chown -R "$USER:$USER" /mnt/ofox_out
+            export OUT_DIR=/mnt/ofox_out
+          else
+            mkdir -p "$HOME/ofox_out"
+            export OUT_DIR="$HOME/ofox_out"
+          fi
+          mkdir -p "$OUT_DIR/tmp"
+          export TMPDIR="$OUT_DIR/tmp"
+          echo "[DISK] Selected OUT_DIR=$OUT_DIR"
+          df -h
+          sudo systemctl stop systemd-oomd 2>/dev/null || true
+          MNT_FREE=$(df -BM --output=avail /mnt 2>/dev/null | tail -1 | tr -dc '0-9')
+          [ -z "$MNT_FREE" ] && MNT_FREE=0
+          if [ "$MNT_FREE" -gt 7000 ] && [ ! -f /mnt/tlp_swap ]; then
+            sudo fallocate -l 6G /mnt/tlp_swap && sudo chmod 600 /mnt/tlp_swap && sudo mkswap /mnt/tlp_swap >/dev/null && sudo swapon /mnt/tlp_swap || true
+          fi
+          free -h
+          export GOGC=50
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export LC_ALL=C
+          source "device/xiaomi/klimt/fox_env.sh"
+          if [ "vendorbootimage" = "vendorbootimage" ]; then export FOX_VENDOR_BOOT_RECOVERY=1; fi
+          source build/envsetup.sh
+          lunch "twrp_klimt-eng"
+          LUNCH_RC=$?
+          if [ "$LUNCH_RC" -ne 0 ]; then
+            echo "[ERR] lunch twrp_klimt-eng failed with exit code $LUNCH_RC"
+            exit $LUNCH_RC
+          fi
+          if [ "vendorbootimage" = "vendorbootimage" ]; then
+            mka adbd vendorbootimage -j$(nproc)
+          else
+            mka vendorbootimage -j$(nproc)
+          fi
+          BUILD_RC=$?
+          if [ "$BUILD_RC" -ne 0 ]; then
+            echo "[ERR] mka vendorbootimage failed with exit code $BUILD_RC"
+            exit $BUILD_RC
+          fi
+          mkdir -p "$HOME/rec_out"
+          cp -v "$OUT_DIR/target/product/klimt/"*.img "$HOME/rec_out/" 2>/dev/null || true
+          cp -v "$OUT_DIR/target/product/klimt/"OrangeFox*.zip "$HOME/rec_out/" 2>/dev/null || true
+          ls -lh "$HOME/rec_out/"
+          if [ "vendorbootimage" = "vendorbootimage" ] && [ -f "$HOME/rec_out/vendor_boot.img" ]; then
+            VB_SZ=$(stat -c%s "$HOME/rec_out/vendor_boot.img" 2>/dev/null || echo 0)
+            echo "[INFO] vendor_boot.img size = $VB_SZ bytes"
+            if [ "$VB_SZ" -lt 10485760 ]; then
+              echo "[ERR] vendor_boot.img qua nho (<10MB), thieu ruot Recovery!"
+              ls -lh "$OUT_DIR/target/product/klimt/"
+              exit 1
+            fi
+          fi
+      - name: Upload OrangeFox Output
+        uses: actions/upload-artifact@v4
+        with:
+          name: ORANGEFOX-klimt
+          if-no-files-found: error
+          path: /home/runner/rec_out/*
